@@ -1,0 +1,22 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.example",
+    "module": "sample-wasm",
+    "version": "1.0",
+    "attributes": { "org.gradle.status": "release" }
+  },
+  "variants": [
+    {
+      "name": "wasmRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.platform.type": "wasm"
+      },
+      "files": [
+        { "name": "sample-wasm-1.0.klib", "url": "sample-wasm-1.0.klib" }
+      ]
+    }
+  ]
+}

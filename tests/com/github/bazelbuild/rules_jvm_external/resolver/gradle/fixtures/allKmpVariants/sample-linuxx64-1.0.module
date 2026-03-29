@@ -1,0 +1,23 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.example",
+    "module": "sample-linuxx64",
+    "version": "1.0",
+    "attributes": { "org.gradle.status": "release" }
+  },
+  "variants": [
+    {
+      "name": "linuxX64ApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.platform.type": "native",
+        "org.jetbrains.kotlin.native.target": "linux_x64"
+      },
+      "files": [
+        { "name": "sample-linuxx64-1.0.klib", "url": "sample-linuxx64-1.0.klib" }
+      ]
+    }
+  ]
+}

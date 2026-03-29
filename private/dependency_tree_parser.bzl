@@ -85,6 +85,100 @@ def _get_maven_url(artifact_urls):
     # Return anything
     return artifact_urls[0]
 
+def _determine_target_visibilities(repository_ctx, explicit_artifacts, simple_coord, target_label):
+    target_visibilities = []
+    if not repository_ctx.attr.strict_visibility or explicit_artifacts.get(simple_coord):
+        target_visibilities.append("//visibility:public")
+    elif repository_ctx.attr.generate_compat_repositories:
+        target_visibilities.append("@%s//:__subpackages__" % target_label)
+    else:
+        target_visibilities.extend(repository_ctx.attr.strict_visibility_value)
+
+    return target_visibilities
+
+def _generate_file_target(
+        repository_ctx,
+        explicit_artifacts,
+        repository_urls,
+        neverlink_artifacts,
+        testonly_artifacts,
+        exclusions,
+        default_visibilities,
+        artifact):
+    to_return = []
+    simple_coord = strip_packaging_and_classifier_and_version(artifact["coordinates"])
+    target_label = escape(simple_coord)
+    artifact_path = artifact["file"]
+    coordinates = artifact.get("maven_coordinates", artifact["coordinates"])
+    maven_url = _get_maven_url(artifact["urls"])
+
+    target_visibilities = _determine_target_visibilities(repository_ctx, explicit_artifacts, simple_coord, target_label)
+    alias_visibility = "\tvisibility = [%s],\n" % (
+        ",".join(["\"%s\"" % t for t in target_visibilities]),
+    )
+
+    target_import_string = ["filegroup("]
+    target_import_string.append("\tname = \"%s\"," % target_label)
+    target_import_string.append("\tsrcs = [\"%s\"]," % artifact_path)
+    target_import_string.append("\ttags = [")
+    target_import_string.append("\t\t\"maven_coordinates=%s\"," % coordinates)
+    if len(artifact["urls"]):
+        target_import_string.append("\t\t\"maven_url=%s\"," % maven_url)
+        repository_url = _find_repository_url(maven_url, repository_urls)
+        if repository_url:
+            target_import_string.append("\t\t\"maven_repository=%s\"," % repository_url)
+    else:
+        target_import_string.append("\t\t\"maven_url=None\",")
+    if neverlink_artifacts.get(simple_coord):
+        target_import_string.append("\t\t\"maven:compile-only\",")
+    if artifact.get("sha256"):
+        target_import_string.append("\t\t\"maven_sha256=%s\"," % artifact["sha256"])
+    if simple_coord in exclusions:
+        for exclusion in exclusions[simple_coord]:
+            target_import_string.append("\t\t\"maven_exclusion=%s\"," % exclusion)
+    target_import_string.append("\t],")
+    if testonly_artifacts.get(simple_coord):
+        target_import_string.append("\ttestonly = True,")
+    target_import_string.append("\tvisibility = [%s]," % (",".join(["\"%s\"" % t for t in target_visibilities])))
+    target_import_string.append(")")
+
+    unpacked = unpack_coordinates(coordinates)
+    url = maven_url if len(artifact["urls"]) else None
+    package_info_name = "%s_package_info" % target_label
+    package_metadata_name = "%s_package_metadata" % target_label
+    to_return.append("""
+package_info(
+    name = {name},
+    package_name = {coordinates},
+    package_url = {url},
+    package_version = {version},
+)
+
+package_metadata(
+    name = {package_metadata_name},
+    purl = {purl},
+    visibility = ["//visibility:public"],
+)
+""".format(
+        coordinates = repr(coordinates),
+        name = repr(package_info_name),
+        package_metadata_name = repr(package_metadata_name),
+        purl = repr(to_purl(coordinates, scheme_and_host(url))),
+        url = repr(url),
+        version = repr(unpacked.version),
+    ))
+
+    to_return.append("\n".join(target_import_string))
+
+    versioned_target_alias_label = escape(strip_packaging_and_classifier(artifact["coordinates"]))
+    to_return.append("alias(\n\tname = \"%s\",\n\tactual = \"%s\",\n%s)" %
+                     (versioned_target_alias_label, target_label, alias_visibility))
+
+    if repository_ctx.attr.maven_install_json:
+        to_return.append(_genrule_copy_artifact_from_http_file(artifact, default_visibilities))
+
+    return to_return
+
 def _generate_target(
         repository_ctx,
         jar_versionless_target_labels,
@@ -107,6 +201,18 @@ def _generate_target(
     # (jvm|aar)_import(
     #
     packaging = artifact_path.split(".").pop()
+    if packaging == "klib":
+        return _generate_file_target(
+            repository_ctx,
+            explicit_artifacts,
+            repository_urls,
+            neverlink_artifacts,
+            testonly_artifacts,
+            exclusions,
+            default_visibilities,
+            artifact,
+        )
+
     if packaging == "jar":
         # Regular `java_import` invokes ijar on all JARs, causing some Scala and
         # Kotlin compile interface JARs to be incorrect. We replace java_import
@@ -348,13 +454,7 @@ package_metadata(
     #   neverlink = True,
     #   testonly = True,
     #   visibility = ["//visibility:public"],
-    target_visibilities = []
-    if not repository_ctx.attr.strict_visibility or explicit_artifacts.get(simple_coord):
-        target_visibilities.append("//visibility:public")
-    elif repository_ctx.attr.generate_compat_repositories:
-        target_visibilities.append("@%s//:__subpackages__" % target_label)
-    else:
-        target_visibilities.extend(repository_ctx.attr.strict_visibility_value)
+    target_visibilities = _determine_target_visibilities(repository_ctx, explicit_artifacts, simple_coord, target_label)
 
     target_import_string.append("\tvisibility = [%s]," % (",".join(["\"%s\"" % t for t in target_visibilities])))
     alias_visibility = "\tvisibility = [%s],\n" % (",".join(["\"%s\"" % t for t in target_visibilities]))

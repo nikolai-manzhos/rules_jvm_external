@@ -1,0 +1,95 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.example",
+    "module": "sample",
+    "version": "1.0",
+    "attributes": { "org.gradle.status": "release" }
+  },
+  "variants": [
+    {
+      "name": "commonMainMetadataElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.platform.type": "common"
+      },
+      "files": [
+        { "name": "sample-1.0.jar", "url": "sample-1.0.jar" }
+      ]
+    },
+    {
+      "name": "jvmRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm",
+        "org.gradle.libraryelements": "jar"
+      },
+      "available-at": {
+        "group": "com.example",
+        "module": "sample-jvm",
+        "version": "1.0",
+        "url": "../../sample-jvm/1.0/sample-jvm-1.0.module"
+      }
+    },
+    {
+      "name": "androidReleaseRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm",
+        "org.gradle.libraryelements": "aar"
+      },
+      "available-at": {
+        "group": "com.example",
+        "module": "sample-android",
+        "version": "1.0",
+        "url": "../../sample-android/1.0/sample-android-1.0.module"
+      }
+    },
+    {
+      "name": "jsRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.platform.type": "js"
+      },
+      "available-at": {
+        "group": "com.example",
+        "module": "sample-js",
+        "version": "1.0",
+        "url": "../../sample-js/1.0/sample-js-1.0.module"
+      }
+    },
+    {
+      "name": "wasmRuntimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.platform.type": "wasm"
+      },
+      "available-at": {
+        "group": "com.example",
+        "module": "sample-wasm",
+        "version": "1.0",
+        "url": "../../sample-wasm/1.0/sample-wasm-1.0.module"
+      }
+    },
+    {
+      "name": "linuxX64ApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.platform.type": "native",
+        "org.jetbrains.kotlin.native.target": "linux_x64"
+      },
+      "available-at": {
+        "group": "com.example",
+        "module": "sample-linuxx64",
+        "version": "1.0",
+        "url": "../../sample-linuxx64/1.0/sample-linuxx64-1.0.module"
+      }
+    }
+  ]
+}

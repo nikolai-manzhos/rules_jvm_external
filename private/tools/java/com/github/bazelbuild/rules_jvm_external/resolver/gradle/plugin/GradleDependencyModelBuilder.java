@@ -32,9 +32,11 @@ import com.google.common.io.Files;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Collectors;
@@ -59,6 +61,7 @@ import org.gradle.api.artifacts.result.ResolvedComponentResult;
 import org.gradle.api.artifacts.result.ResolvedDependencyResult;
 import org.gradle.api.artifacts.result.UnresolvedDependencyResult;
 import org.gradle.api.attributes.Attribute;
+import org.gradle.api.attributes.Category;
 import org.gradle.api.attributes.LibraryElements;
 import org.gradle.api.attributes.Usage;
 import org.gradle.maven.MavenModule;
@@ -72,6 +75,35 @@ import org.gradle.tooling.provider.model.ToolingModelBuilder;
  */
 public class GradleDependencyModelBuilder implements ToolingModelBuilder {
 
+  private static final Attribute<String> KOTLIN_PLATFORM_TYPE_ATTRIBUTE =
+      Attribute.of("org.jetbrains.kotlin.platform.type", String.class);
+  private static final Attribute<String> KOTLIN_NATIVE_TARGET_ATTRIBUTE =
+      Attribute.of("org.jetbrains.kotlin.native.target", String.class);
+
+  private static final List<String> KOTLIN_NATIVE_TARGETS =
+      List.of(
+          "android_arm32",
+          "android_arm64",
+          "android_x64",
+          "android_x86",
+          "ios_arm64",
+          "ios_simulator_arm64",
+          "ios_x64",
+          "linux_arm64",
+          "linux_x64",
+          "macos_arm64",
+          "macos_x64",
+          "mingw_x64",
+          "tvos_arm64",
+          "tvos_simulator_arm64",
+          "tvos_x64",
+          "watchos_arm32",
+          "watchos_arm64",
+          "watchos_device_arm64",
+          "watchos_simulator_arm64",
+          "watchos_x64",
+          "watchos_x86");
+
   @Override
   public boolean canBuild(String modelName) {
     return modelName.equals(GradleDependencyModel.class.getName());
@@ -80,85 +112,163 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
   @Override
   public Object buildAll(String modelName, Project project) {
     GradleDependencyModel gradleDependencyModel = new GradleDependencyModelImpl();
-    // We only resolve dependencies and fetch artifacts for this configuration
-    // similar to how we do in the Maven resolver
-    Configuration cfg = project.getConfigurations().getByName("runtimeClasspath");
+    Configuration runtimeClasspathCfg = project.getConfigurations().getByName("runtimeClasspath");
 
-    List<GradleDependency> declaredDeps = collectDeclaredDependencies(cfg);
+    List<GradleDependency> declaredDeps = collectDeclaredDependencies(runtimeClasspathCfg);
     // This stores the mapping between coordinates to the GradleResolvedDependency interface
     // which contains the resolved dependency information from the tooling API, additionally it'll
     // also
     // be used to attach the actual artifacts later
     ConcurrentHashMap<Coordinates, GradleResolvedDependency>
         coordinatesGradleResolvedDependencyMap = new ConcurrentHashMap<>();
-    // We get the root nodes in the dependency graph (or rather forest here since there can be
-    // disjoint trees)
-    List<GradleResolvedDependency> resolvedRoots =
-        collectResolvedDependencies(cfg, coordinatesGradleResolvedDependencyMap);
+    LinkedHashMap<String, GradleResolvedDependency> rootsByKey = new LinkedHashMap<>();
+    List<GradleUnresolvedDependency> unresolvedDependencies = new ArrayList<>();
 
-    // Collect any unresolved dependencies from the runtimeClasspath configuration
-    List<GradleUnresolvedDependency> unresolvedDependenciesRuntimeClasspath =
-        getUnresolvedDependencies(cfg);
+    List<Configuration> configurationsToResolve = new ArrayList<>();
+    configurationsToResolve.add(runtimeClasspathCfg);
+    configurationsToResolve.addAll(createSupplementalKmpConfigurations(project, runtimeClasspathCfg));
 
-    List<Dependency> unresolvedDependencies =
-        unresolvedDependenciesRuntimeClasspath.stream()
-            .map(
-                dep -> {
-                  String coords = dep.getGroup() + ":" + dep.getName() + ":" + dep.getVersion();
-                  return project.getDependencies().create(coords);
-                })
-            .collect(Collectors.toList());
-
-    // Create a configuration to resolve android dependencies (it can be used for other platforms
-    // in the future as well like Kotlin multiplatform).
-    List<Dependency> detachedDeps = new ArrayList<>(unresolvedDependencies);
-
-    // Add all declared dependencies to the detached configuration to ensure we have
-    // all necessary BOMs/platforms and constraints available for resolution.
-    // This is critical for dependencies that rely on BOMs for versioning.
-    detachedDeps.addAll(cfg.getAllDependencies());
-
-    Configuration detachedCfg =
-        project.getConfigurations().detachedConfiguration(detachedDeps.toArray(new Dependency[0]));
-    // Ensure the detached configuration respects the same exclude rules as the original
-    // configuration
-    if (!cfg.getExcludeRules().isEmpty()) {
-      // Ensure excludes are applied to the detached config
-      for (org.gradle.api.artifacts.ExcludeRule rule : cfg.getExcludeRules()) {
-        detachedCfg.exclude(
-            java.util.Map.of(
-                "group", rule.getGroup(),
-                "module", rule.getModule()));
+    for (Configuration configuration : configurationsToResolve) {
+      mergeRoots(
+          rootsByKey,
+          collectResolvedDependencies(configuration, coordinatesGradleResolvedDependencyMap));
+      if (configuration.equals(runtimeClasspathCfg)) {
+        unresolvedDependencies.addAll(getUnresolvedDependencies(configuration));
       }
     }
 
-    // build the updated dependency graph with the detached configuration for all the
-    // dependencies that we couldn't resolve with the default configuration
-    List<GradleResolvedDependency> resolvedDetachedRoots =
-        resolveDetachedGraph(detachedCfg, coordinatesGradleResolvedDependencyMap);
-
-    List<GradleResolvedDependency> roots =
-        Streams.concat(resolvedRoots.stream(), resolvedDetachedRoots.stream())
-            .collect(Collectors.toList());
-    // Use the ArtifactView API to get all the resolved artifacts (jars, aars)
-    // The ArtifactView API doesn't download some of the classifiers by default, so we handle that
-    // here
-    collectAllResolvedArtifacts(
-        project, cfg, detachedCfg, roots, coordinatesGradleResolvedDependencyMap, declaredDeps);
+    List<GradleResolvedDependency> roots = new ArrayList<>(rootsByKey.values());
+    collectAllResolvedArtifacts(project, configurationsToResolve, roots, coordinatesGradleResolvedDependencyMap, declaredDeps);
     gradleDependencyModel.getResolvedDependencies().addAll(roots);
-
-    // if anything is still unresolved, then add it for reporting
     gradleDependencyModel
         .getUnresolvedDependencies()
-        .addAll(getUnresolvedDependencies(detachedCfg));
+        .addAll(deduplicateUnresolvedDependencies(unresolvedDependencies));
     return gradleDependencyModel;
   }
 
-  private List<GradleResolvedDependency> resolveDetachedGraph(
-      Configuration detachedCfg,
-      ConcurrentHashMap<Coordinates, GradleResolvedDependency>
-          coordinatesGradleResolvedDependencyMap) {
-    return collectResolvedDependencies(detachedCfg, coordinatesGradleResolvedDependencyMap);
+  private void mergeRoots(
+      Map<String, GradleResolvedDependency> rootsByKey, List<GradleResolvedDependency> roots) {
+    for (GradleResolvedDependency root : roots) {
+      rootsByKey.putIfAbsent(makeDependencyKey(root), root);
+    }
+  }
+
+  private List<GradleUnresolvedDependency> deduplicateUnresolvedDependencies(
+      List<GradleUnresolvedDependency> unresolvedDependencies) {
+    LinkedHashMap<String, GradleUnresolvedDependency> deduped = new LinkedHashMap<>();
+    for (GradleUnresolvedDependency unresolved : unresolvedDependencies) {
+      String key =
+          unresolved.getGroup()
+              + ":"
+              + unresolved.getName()
+              + ":"
+              + unresolved.getVersion()
+              + ":"
+              + unresolved.getFailureReason();
+      deduped.putIfAbsent(key, unresolved);
+    }
+    return new ArrayList<>(deduped.values());
+  }
+
+  private List<Configuration> createSupplementalKmpConfigurations(
+      Project project, Configuration baseConfiguration) {
+    List<Configuration> configurations = new ArrayList<>();
+
+    configurations.add(
+        createDetachedConfiguration(
+            project,
+            baseConfiguration,
+            attrs -> {
+              attrs.attribute(
+                  Category.CATEGORY_ATTRIBUTE,
+                  project.getObjects().named(Category.class, Category.LIBRARY));
+              attrs.attribute(
+                  Usage.USAGE_ATTRIBUTE,
+                  project.getObjects().named(Usage.class, "kotlin-api"));
+              attrs.attribute(KOTLIN_PLATFORM_TYPE_ATTRIBUTE, "common");
+            }));
+
+    configurations.add(
+        createDetachedConfiguration(
+            project,
+            baseConfiguration,
+            attrs -> {
+              attrs.attribute(
+                  Category.CATEGORY_ATTRIBUTE,
+                  project.getObjects().named(Category.class, Category.LIBRARY));
+              attrs.attribute(
+                  Usage.USAGE_ATTRIBUTE,
+                  project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME));
+              attrs.attribute(KOTLIN_PLATFORM_TYPE_ATTRIBUTE, "androidJvm");
+              attrs.attribute(
+                  LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+                  project.getObjects().named(LibraryElements.class, "aar"));
+            }));
+
+    configurations.add(
+        createDetachedConfiguration(
+            project,
+            baseConfiguration,
+            attrs -> {
+              attrs.attribute(
+                  Category.CATEGORY_ATTRIBUTE,
+                  project.getObjects().named(Category.class, Category.LIBRARY));
+              attrs.attribute(
+                  Usage.USAGE_ATTRIBUTE,
+                  project.getObjects().named(Usage.class, "kotlin-runtime"));
+              attrs.attribute(KOTLIN_PLATFORM_TYPE_ATTRIBUTE, "js");
+            }));
+
+    configurations.add(
+        createDetachedConfiguration(
+            project,
+            baseConfiguration,
+            attrs -> {
+              attrs.attribute(
+                  Category.CATEGORY_ATTRIBUTE,
+                  project.getObjects().named(Category.class, Category.LIBRARY));
+              attrs.attribute(
+                  Usage.USAGE_ATTRIBUTE,
+                  project.getObjects().named(Usage.class, "kotlin-runtime"));
+              attrs.attribute(KOTLIN_PLATFORM_TYPE_ATTRIBUTE, "wasm");
+            }));
+
+    for (String nativeTarget : KOTLIN_NATIVE_TARGETS) {
+      configurations.add(
+          createDetachedConfiguration(
+              project,
+              baseConfiguration,
+              attrs -> {
+                attrs.attribute(
+                    Category.CATEGORY_ATTRIBUTE,
+                    project.getObjects().named(Category.class, Category.LIBRARY));
+                attrs.attribute(
+                    Usage.USAGE_ATTRIBUTE,
+                    project.getObjects().named(Usage.class, "kotlin-api"));
+                attrs.attribute(KOTLIN_PLATFORM_TYPE_ATTRIBUTE, "native");
+                attrs.attribute(KOTLIN_NATIVE_TARGET_ATTRIBUTE, nativeTarget);
+              }));
+    }
+
+    return configurations;
+  }
+
+  private Configuration createDetachedConfiguration(
+      Project project,
+      Configuration baseConfiguration,
+      java.util.function.Consumer<org.gradle.api.attributes.AttributeContainer> attributesSetter) {
+    List<Dependency> dependencies = new ArrayList<>(baseConfiguration.getAllDependencies());
+    Configuration configuration =
+        project.getConfigurations().detachedConfiguration(dependencies.toArray(new Dependency[0]));
+
+    if (!baseConfiguration.getExcludeRules().isEmpty()) {
+      for (org.gradle.api.artifacts.ExcludeRule rule : baseConfiguration.getExcludeRules()) {
+        configuration.exclude(java.util.Map.of("group", rule.getGroup(), "module", rule.getModule()));
+      }
+    }
+
+    attributesSetter.accept(configuration.getAttributes());
+    return configuration;
   }
 
   private List<GradleDependency> collectDeclaredDependencies(Configuration cfg) {
@@ -372,12 +482,26 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
                 description ->
                     description.contains("platform") || description.contains("constraint"))
             .collect(Collectors.toList());
-    info.setFromBom(!bomDescriptions.isEmpty());
+    info.setFromBom(info.isFromBom() || !bomDescriptions.isEmpty());
 
-    info.setChildren(children);
+    LinkedHashMap<String, GradleResolvedDependency> mergedChildren = new LinkedHashMap<>();
+    if (info.getChildren() != null) {
+      for (GradleResolvedDependency child : info.getChildren()) {
+        mergedChildren.put(makeDependencyKey(child), child);
+      }
+    }
+    for (GradleResolvedDependency child : children) {
+      mergedChildren.put(makeDependencyKey(child), child);
+    }
+
+    info.setChildren(new ArrayList<>(mergedChildren.values()));
     info.setConflict(info.getRequestedVersions().size() > 1);
     coordinatesGradleResolvedDependencyMap.put(coordinates, info);
     return info;
+  }
+
+  private String makeDependencyKey(GradleResolvedDependency dependency) {
+    return dependency.getGroup() + ":" + dependency.getName() + ":" + dependency.getVersion();
   }
 
   // The ArtifactView api doesn't provide a way to obtain the classifier (the legacy API does but it
@@ -413,95 +537,50 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
 
   private void collectAllResolvedArtifacts(
       Project project,
-      Configuration runtimeClassPathCfg,
-      Configuration detachedCfg,
+      List<Configuration> configurations,
       List<GradleResolvedDependency> resolvedRoots,
       Map<Coordinates, GradleResolvedDependency> coordinatesMap,
       List<GradleDependency> declaredDeps) {
 
-    // Collect JAR artifacts - we need to check both JAVA_API and JAVA_RUNTIME because some
-    // libraries (like resilience4j) only publish runtime variants, while others might only
-    // have API variants. We'll collect from both and merge them.
-    ArtifactView apiJars =
-        runtimeClassPathCfg
-            .getIncoming()
-            .artifactView(
-                spec -> {
-                  spec.setLenient(true);
-                  spec.attributes(
-                      attrs ->
-                          attrs.attribute(
-                              Usage.USAGE_ATTRIBUTE,
-                              project.getObjects().named(Usage.class, Usage.JAVA_API)));
-                });
+    for (Configuration configuration : configurations) {
+      if ("runtimeClasspath".equals(configuration.getName())) {
+        ArtifactView apiArtifacts =
+            configuration
+                .getIncoming()
+                .artifactView(
+                    spec -> {
+                      spec.setLenient(true);
+                      spec.attributes(
+                          attrs ->
+                              attrs.attribute(
+                                  Usage.USAGE_ATTRIBUTE,
+                                  project.getObjects().named(Usage.class, Usage.JAVA_API)));
+                    });
+        ArtifactView runtimeArtifacts =
+            configuration
+                .getIncoming()
+                .artifactView(
+                    spec -> {
+                      spec.setLenient(true);
+                      spec.attributes(
+                          attrs ->
+                              attrs.attribute(
+                                  Usage.USAGE_ATTRIBUTE,
+                                  project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME)));
+                    });
+        collectArtifactsFromArtifactView(apiArtifacts, coordinatesMap);
+        collectArtifactsFromArtifactView(runtimeArtifacts, coordinatesMap);
+      }
 
-    ArtifactView runtimeJars =
-        runtimeClassPathCfg
-            .getIncoming()
-            .artifactView(
-                spec -> {
-                  spec.setLenient(true);
-                  spec.attributes(
-                      attrs ->
-                          attrs.attribute(
-                              Usage.USAGE_ATTRIBUTE,
-                              project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME)));
-                });
-
-    // collect JAR artifacts from both views
-    collectArtifactsFromArtifactView(apiJars, coordinatesMap);
-    collectArtifactsFromArtifactView(runtimeJars, coordinatesMap);
-
-    ArtifactView aarView =
-        detachedCfg
-            .getIncoming()
-            .artifactView(
-                spec -> {
-                  spec.setLenient(true); // tolerate dependencies without AAR variants
-                  spec.attributes(
-                      attrs -> {
-                        attrs.attribute(
-                            Usage.USAGE_ATTRIBUTE,
-                            project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME));
-                        attrs.attribute(
-                            LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
-                            project.getObjects().named(LibraryElements.class, "aar"));
-                      });
-                  spec.withVariantReselection();
-                });
-
-    // Collect Android artifacts  (AARs)
-    collectArtifactsFromArtifactView(aarView, coordinatesMap);
-
-    // Also collect JARs from the detached configuration, as it contains resolved versions
-    // of dependencies that failed in the main runtimeClasspath (e.g. due to missing versions
-    // provided by BOMs)
-    ArtifactView detachedApiJars =
-        detachedCfg
-            .getIncoming()
-            .artifactView(
-                spec -> {
-                  spec.setLenient(true);
-                  spec.attributes(
-                      attrs ->
-                          attrs.attribute(
-                              Usage.USAGE_ATTRIBUTE,
-                              project.getObjects().named(Usage.class, Usage.JAVA_API)));
-                });
-    ArtifactView detachedRuntimeJars =
-        detachedCfg
-            .getIncoming()
-            .artifactView(
-                spec -> {
-                  spec.setLenient(true);
-                  spec.attributes(
-                      attrs ->
-                          attrs.attribute(
-                              Usage.USAGE_ATTRIBUTE,
-                              project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME)));
-                });
-    collectArtifactsFromArtifactView(detachedApiJars, coordinatesMap);
-    collectArtifactsFromArtifactView(detachedRuntimeJars, coordinatesMap);
+      ArtifactView selectedArtifacts =
+          configuration
+              .getIncoming()
+              .artifactView(
+                  spec -> {
+                    spec.setLenient(true);
+                  });
+      collectArtifactsFromArtifactView(selectedArtifacts, coordinatesMap);
+    }
 
     // Collect POM files explicitly as gradle doesn't fetch them unless requested
     collectPOMsForAllComponents(project, resolvedRoots, coordinatesMap, declaredDeps);
@@ -575,6 +654,7 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
         resolvedArtifact.setClassifier(extractClassifier(artifact.getFile(), identifier));
         String fileExtension = Files.getFileExtension(artifact.getFile().getName());
         resolvedArtifact.setExtension(mapPackagingToExtension(fileExtension));
+        resolvedArtifact.setVariantAttributes(extractVariantAttributes(artifact));
 
         Coordinates coordinates =
             new Coordinates(
@@ -583,10 +663,42 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
             coordinatesGradleResolvedDependencyMap.get(coordinates);
         if (resolvedDependency != null) {
           synchronized (resolvedDependency) {
-            resolvedDependency.addArtifact(resolvedArtifact);
+            maybeAddArtifact(resolvedDependency, resolvedArtifact);
           }
         }
       }
+    }
+  }
+
+  private Map<String, String> extractVariantAttributes(ResolvedArtifactResult artifact) {
+    Map<String, String> variantAttributes = new TreeMap<>();
+    artifact
+        .getVariant()
+        .getAttributes()
+        .keySet()
+        .forEach(
+            attribute -> {
+              Object value = artifact.getVariant().getAttributes().getAttribute(attribute);
+              if (value != null) {
+                variantAttributes.put(attribute.getName(), String.valueOf(value));
+              }
+            });
+    return variantAttributes;
+  }
+
+  private void maybeAddArtifact(
+      GradleResolvedDependency resolvedDependency, GradleResolvedArtifact candidate) {
+    boolean alreadyPresent =
+        resolvedDependency.getArtifacts().stream()
+            .anyMatch(
+                existing ->
+                    existing.getFile() != null
+                        && existing.getFile().equals(candidate.getFile())
+                        && java.util.Objects.equals(existing.getExtension(), candidate.getExtension())
+                        && java.util.Objects.equals(
+                            existing.getClassifier(), candidate.getClassifier()));
+    if (!alreadyPresent) {
+      resolvedDependency.addArtifact(candidate);
     }
   }
 
@@ -650,7 +762,7 @@ public class GradleDependencyModelBuilder implements ToolingModelBuilder {
             resolvedArtifact.setFile(resolvedArtifactResult.getFile());
             String packaging = PomUtil.extractPackagingFromPom(resolvedArtifactResult.getFile());
             resolvedArtifact.setExtension(mapPackagingToExtension(packaging));
-            resolvedDependency.addArtifact(resolvedArtifact);
+            maybeAddArtifact(resolvedDependency, resolvedArtifact);
           }
         }
       }

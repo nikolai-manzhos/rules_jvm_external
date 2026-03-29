@@ -26,6 +26,8 @@ import com.github.bazelbuild.rules_jvm_external.resolver.Resolver;
 import com.github.bazelbuild.rules_jvm_external.resolver.ResolverTestBase;
 import com.github.bazelbuild.rules_jvm_external.resolver.cmd.ResolverConfig;
 import com.github.bazelbuild.rules_jvm_external.resolver.events.EventListener;
+import com.github.bazelbuild.rules_jvm_external.resolver.gradle.models.GradleResolvedArtifact;
+import com.github.bazelbuild.rules_jvm_external.resolver.gradle.models.GradleResolvedArtifactImpl;
 import com.github.bazelbuild.rules_jvm_external.resolver.netrc.Netrc;
 import com.google.common.graph.Graph;
 import com.google.devtools.build.runfiles.AutoBazelRepository;
@@ -34,6 +36,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -86,17 +89,15 @@ public class GradleResolverTest extends ResolverTestBase {
   }
 
   @Test
-  public void resolvesJvmButNotAndroidVariant() throws IOException, XMLStreamException {
+  public void resolvesJvmAndAndroidVariants() throws IOException, XMLStreamException {
     // This test validates a scenario similar to
     // https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/5.1.0/okhttp-5.1.0.module
     // which supports 2 different coordinates with one base coordinate - one for JVM and android
     // using variant selection.
-    // Right now, we only resolve the default runtime classpath configuration, so we'll only resolve
-    // the JVM variant
-    // and won't have the android variant
+    // The Gradle resolver should make both published runtime variants available.
     Coordinates baseCoordinates = new Coordinates("com.example:sample:1.0");
     Coordinates jvmCoordinates = new Coordinates("com.example:sample-jvm:1.0");
-    Coordinates androidCoordinates = new Coordinates("com.example:sample-android:1.0");
+    Coordinates androidCoordinates = new Coordinates("com.example:sample-android:aar:1.0");
     MavenRepo mavenRepo = MavenRepo.create();
     GradleModuleMetadataHelper moduleMetadataHelper = new GradleModuleMetadataHelper(mavenRepo);
 
@@ -128,12 +129,101 @@ public class GradleResolverTest extends ResolverTestBase {
             .resolve(prepareRequestFor(mavenRepo.getPath().toUri(), baseCoordinates))
             .getResolution();
 
-    // sample-jvm resolves indirectly through sample using the gradle module metadata redirect
-    // but not sample-android as we don't resolve multiple variants currently.
-    assertEquals(2, resolved.nodes().size());
-    // Once we support resolving android variant, this test should be updated to ensure
-    // sample-android is also resolved
-    assertEquals(Set.of(baseCoordinates, jvmCoordinates), resolved.nodes());
+    // sample-jvm and sample-android both resolve indirectly through sample using variant selection.
+    assertEquals(3, resolved.nodes().size());
+    assertEquals(Set.of(baseCoordinates, jvmCoordinates, androidCoordinates), resolved.nodes());
+  }
+
+  @Test
+  public void resolvesAllPublishedKmpVariantsAndPreservesKlibArtifacts()
+      throws IOException, XMLStreamException {
+    Coordinates baseCoordinates = new Coordinates("com.example:sample:1.0");
+    Coordinates jvmCoordinates = new Coordinates("com.example:sample-jvm:1.0");
+    Coordinates androidCoordinates = new Coordinates("com.example:sample-android:aar:1.0");
+    Coordinates jsCoordinates = new Coordinates("com.example:sample-js:klib:1.0");
+    Coordinates wasmCoordinates = new Coordinates("com.example:sample-wasm:klib:1.0");
+    Coordinates linuxCoordinates = new Coordinates("com.example:sample-linuxx64:klib:1.0");
+    MavenRepo mavenRepo = MavenRepo.create();
+    GradleModuleMetadataHelper moduleMetadataHelper = new GradleModuleMetadataHelper(mavenRepo);
+
+    Runfiles runfiles =
+        Runfiles.preload().withSourceRepository(AutoBazelRepository_GradleResolverTest.NAME);
+    Path baseMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(baseCoordinates, Files.readString(baseMetadataPath));
+
+    Path jvmMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-jvm-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(jvmCoordinates, Files.readString(jvmMetadataPath));
+
+    Path androidMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-android-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(androidCoordinates, Files.readString(androidMetadataPath));
+
+    Path jsMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-js-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(jsCoordinates, Files.readString(jsMetadataPath));
+
+    Path wasmMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-wasm-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(wasmCoordinates, Files.readString(wasmMetadataPath));
+
+    Path linuxMetadataPath =
+        Paths.get(
+            runfiles.rlocation(
+                "rules_jvm_external/tests/com/github/bazelbuild/rules_jvm_external/resolver/gradle/fixtures/allKmpVariants/sample-linuxx64-1.0.module"));
+    moduleMetadataHelper.addToMavenRepo(linuxCoordinates, Files.readString(linuxMetadataPath));
+
+    ResolutionResult result =
+        resolver.resolve(prepareRequestFor(mavenRepo.getPath().toUri(), baseCoordinates));
+    Graph<Coordinates> resolved = result.getResolution();
+
+    assertEquals(
+        Set.of(
+            baseCoordinates,
+            jvmCoordinates,
+            androidCoordinates,
+            jsCoordinates,
+            wasmCoordinates,
+            linuxCoordinates),
+        resolved.nodes());
+    assertEquals(6, resolved.nodes().size());
+
+    Map<Coordinates, Path> paths = result.getPaths();
+    assertTrue(paths.get(jsCoordinates).toString().endsWith(".klib"));
+    assertTrue(paths.get(wasmCoordinates).toString().endsWith(".klib"));
+    assertTrue(paths.get(linuxCoordinates).toString().endsWith(".klib"));
+  }
+
+  @Test
+  public void prefersConcreteArtifactOverPomWhenChoosingPath() throws IOException {
+    Coordinates coordinates = new Coordinates("com.squareup:kotlinpoet:1.17.0");
+    Path tempDir = Files.createTempDirectory("gradle-resolver-path-choice");
+    Path metadataJar = Files.writeString(tempDir.resolve("kotlinpoet-metadata-1.17.0.jar"), "jar");
+    Path pom = Files.writeString(tempDir.resolve("kotlinpoet-1.17.0.pom"), "pom");
+
+    GradleResolvedArtifact jarArtifact = new GradleResolvedArtifactImpl();
+    jarArtifact.setFile(metadataJar.toFile());
+    jarArtifact.setExtension("jar");
+
+    GradleResolvedArtifact pomArtifact = new GradleResolvedArtifactImpl();
+    pomArtifact.setFile(pom.toFile());
+    pomArtifact.setExtension("jar");
+
+    assertEquals(
+        metadataJar.toFile(),
+        GradleResolver.chooseBestFileForCoordinates(
+            coordinates, List.of(pomArtifact, jarArtifact)));
   }
 
   @Test

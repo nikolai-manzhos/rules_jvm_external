@@ -182,6 +182,11 @@ public class GradleResolver implements Resolver {
     for (GradleResolvedDependency dependency : implementationDependencies) {
       Set<Coordinates> visited = new HashSet<>();
       for (GradleResolvedArtifact artifact : dependency.getArtifacts()) {
+        // Apply the shared POM filtering before creating top-level graph nodes.
+        if (shouldSkipPomArtifact(dependency.getArtifacts(), artifact)) {
+          continue;
+        }
+
         GradleCoordinates gradleCoordinates =
             new GradleCoordinatesImpl(
                 dependency.getGroup(),
@@ -251,6 +256,11 @@ public class GradleResolver implements Resolver {
             .collect(Collectors.toSet());
 
     for (GradleUnresolvedDependency dependency : unresolvedDependencies) {
+      // String groupArtifact = dependency.getGroup() + ":" + dependency.getName();
+      // if (resolvedGroupArtifacts.contains(groupArtifact)) {
+      //   continue;
+      // }
+
       Coordinates coordinates =
           new Coordinates(
               dependency.getGroup() + ":" + dependency.getName() + ":" + dependency.getVersion());
@@ -292,30 +302,7 @@ public class GradleResolver implements Resolver {
         continue; // Only process nodes in the final graph
       }
 
-      File bestFile = null;
-      // Prefer jar/aar with name matching artifactId-version to avoid picking wrong version
-      for (GradleResolvedArtifact artifact : entry.getValue()) {
-        File file = artifact.getFile();
-        if (file == null || !file.exists()) {
-          continue;
-        }
-        String name = file.getName();
-        boolean isJarOrAar = name.endsWith(".jar") || name.endsWith(".aar");
-        if (isJarOrAar && name.contains(coords.getArtifactId() + "-" + coords.getVersion())) {
-          bestFile = file;
-          break;
-        }
-      }
-      // Fallback: any existing file (including pom)
-      if (bestFile == null) {
-        for (GradleResolvedArtifact artifact : entry.getValue()) {
-          File file = artifact.getFile();
-          if (file != null && file.exists()) {
-            bestFile = file;
-            break;
-          }
-        }
-      }
+      File bestFile = chooseBestFileForCoordinates(coords, entry.getValue());
       if (bestFile != null) {
         paths.put(coords, bestFile.toPath());
       }
@@ -348,6 +335,11 @@ public class GradleResolver implements Resolver {
     if (parentInfo.getChildren() != null) {
       for (GradleResolvedDependency childInfo : parentInfo.getChildren()) {
         for (GradleResolvedArtifact childArtifact : childInfo.getArtifacts()) {
+          // Apply the same filtering when creating transitive child nodes and edges.
+          if (shouldSkipPomArtifact(childInfo.getArtifacts(), childArtifact)) {
+            continue;
+          }
+
           GradleCoordinates childCoordinates =
               new GradleCoordinatesImpl(
                   childInfo.getGroup(),
@@ -515,6 +507,94 @@ public class GradleResolver implements Resolver {
       graph.removeNode(n);
       paths.remove(n);
     }
+  }
+
+  private boolean shouldSkipPomArtifact(
+      List<GradleResolvedArtifact> artifacts, GradleResolvedArtifact artifact) {
+    // Gradle commonly exposes both the concrete artifact and its POM. This parser turns each
+    // artifact into a graph node, and later coerces pom packaging to the default jar coordinates.
+    // Without this guard, a real aar/klib module can also grow a bogus unclassified jar-like node.
+    // We use the same check for roots and transitives because those nodes are built in separate
+    // loops. Still keep pure-POM cases and classified-only cases so relocation handling and legacy
+    // base-coordinate behavior continue to work.
+    if (artifact == null || artifact.getFile() == null) {
+      return false;
+    }
+    if (!artifact.getFile().getName().endsWith(".pom")) {
+      return false;
+    }
+
+    return artifacts.stream()
+        .filter(candidate -> candidate != null && candidate.getFile() != null)
+        .filter(candidate -> !candidate.getFile().getName().endsWith(".pom"))
+        .anyMatch(
+            candidate ->
+                candidate.getClassifier() == null || candidate.getClassifier().isEmpty());
+  }
+
+  static File chooseBestFileForCoordinates(
+      Coordinates coords, List<GradleResolvedArtifact> artifacts) {
+    File exactMatch = findBestMatchingFile(coords, artifacts, true);
+    if (exactMatch != null) {
+      return exactMatch;
+    }
+
+    File nonPomFallback = findBestMatchingFile(coords, artifacts, false);
+    if (nonPomFallback != null) {
+      return nonPomFallback;
+    }
+
+    for (GradleResolvedArtifact artifact : artifacts) {
+      File file = artifact.getFile();
+      if (file != null && file.exists()) {
+        return file;
+      }
+    }
+    return null;
+  }
+
+  private static File findBestMatchingFile(
+      Coordinates coords, List<GradleResolvedArtifact> artifacts, boolean requireExactExtension) {
+    String expectedClassifier = normalizeClassifier(coords.getClassifier());
+    String expectedExtension = normalizeExtension(coords.getExtension());
+
+    for (GradleResolvedArtifact artifact : artifacts) {
+      File file = artifact.getFile();
+      if (file == null || !file.exists() || file.getName().endsWith(".pom")) {
+        continue;
+      }
+
+      String actualClassifier = normalizeClassifier(artifact.getClassifier());
+      if (!expectedClassifier.equals(actualClassifier)) {
+        continue;
+      }
+
+      String actualExtension = normalizeExtension(getFileExtension(file));
+      if (requireExactExtension && !expectedExtension.equals(actualExtension)) {
+        continue;
+      }
+
+      return file;
+    }
+
+    return null;
+  }
+
+  private static String normalizeClassifier(String classifier) {
+    return classifier == null || classifier.isEmpty() || "jar".equals(classifier) ? "" : classifier;
+  }
+
+  private static String normalizeExtension(String extension) {
+    return extension == null || extension.isEmpty() ? "jar" : extension;
+  }
+
+  private static String getFileExtension(File file) {
+    String name = file.getName();
+    int dot = name.lastIndexOf('.');
+    if (dot == -1 || dot == name.length() - 1) {
+      return "";
+    }
+    return name.substring(dot + 1);
   }
 
   private Coordinates readRelocationTarget(File pomFile, Coordinates fallback) {

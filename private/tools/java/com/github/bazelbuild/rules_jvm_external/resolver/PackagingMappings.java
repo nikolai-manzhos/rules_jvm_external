@@ -30,6 +30,7 @@ public class PackagingMappings {
           "dylib", new ExtensionAndClassifier("dylib", ""),
           "exe", new ExtensionAndClassifier("exe", ""),
           "json", new ExtensionAndClassifier("json", ""),
+          "klib", new ExtensionAndClassifier("klib", ""),
           "so", new ExtensionAndClassifier("so", ""));
 
   private static final ArtifactTypeRegistry TYPE_REGISTRY =

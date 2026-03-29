@@ -8,6 +8,7 @@ SUPPORTED_PACKAGING_TYPES = [
     "hk2-jar",
     "jar",
     "json",
+    "klib",
     "maven-plugin",
     "orbit",
     "pom",
