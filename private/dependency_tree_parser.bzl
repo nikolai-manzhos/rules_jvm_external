@@ -179,6 +179,42 @@ package_metadata(
 
     return to_return
 
+def _artifact_packaging(artifact):
+    artifact_path = artifact.get("file")
+    if artifact_path:
+        return artifact_path.split(".").pop()
+    return get_packaging(artifact["coordinates"])
+
+def _generate_pom_dependency_target(artifact, target_label, visibility):
+    target_import_string = ["java_library("]
+    target_import_string.append("\tname = \"%s\"," % target_label)
+    target_import_string.append("\texports = [")
+
+    target_import_labels = []
+    for dep in artifact.get("deps", []):
+        dep_target_label = escape(strip_packaging_and_classifier_and_version(dep))
+
+        # Coursier returns cyclic dependencies sometimes. Handle it here.
+        # See https://github.com/bazelbuild/rules_jvm_external/issues/172
+        if dep_target_label != target_label:
+            target_import_labels.append("\t\t\":%s\",\n" % dep_target_label)
+    target_import_labels = _deduplicate_list(target_import_labels)
+
+    target_import_string.append("".join(target_import_labels) + "\t],")
+    coordinates = artifact.get("maven_coordinates", artifact["coordinates"])
+    target_import_string.append("\ttags = [\"maven_coordinates=%s\"]," % coordinates)
+
+    alias_visibility = "\tvisibility = %s,\n" % visibility
+    target_import_string.append("\tvisibility = %s," % visibility)
+    target_import_string.append(")")
+
+    versioned_target_alias_label = escape(strip_packaging_and_classifier(artifact["coordinates"]))
+    return [
+        "\n".join(target_import_string),
+        "alias(\n\tname = \"%s\",\n\tactual = \"%s\",\n%s)" %
+        (versioned_target_alias_label, target_label, alias_visibility),
+    ]
+
 def _generate_target(
         repository_ctx,
         jar_versionless_target_labels,
@@ -200,7 +236,11 @@ def _generate_target(
     #
     # (jvm|aar)_import(
     #
-    packaging = artifact_path.split(".").pop()
+    packaging = _artifact_packaging(artifact)
+    if packaging == "pom":
+        target_visibilities = _determine_target_visibilities(repository_ctx, explicit_artifacts, simple_coord, target_label)
+        visibility = "[%s]" % (",".join(["\"%s\"" % v for v in target_visibilities]))
+        return _generate_pom_dependency_target(artifact, target_label, visibility)
     if packaging == "klib":
         return _generate_file_target(
             repository_ctx,
@@ -579,7 +619,7 @@ def _generate_imports(repository_ctx, dependencies, explicit_artifacts, neverlin
         if skip_maven_local_dependencies and is_maven_local_path(artifact_path):
             continue
         simple_coord = strip_packaging_and_classifier_and_version(artifact["coordinates"])
-        packaging = get_packaging(artifact["coordinates"])
+        packaging = _artifact_packaging(artifact)
         target_label = escape(simple_coord)
         visibility = ""
         if repository_ctx.attr.strict_visibility and explicit_artifacts.get(simple_coord):
@@ -671,34 +711,7 @@ def _generate_imports(repository_ctx, dependencies, explicit_artifacts, neverlin
             # parent artifact that just exports its dependencies, instead of
             # failing.
             seen_imports[target_label] = True
-            target_import_string = ["java_library("]
-            target_import_string.append("\tname = \"%s\"," % target_label)
-            target_import_string.append("\texports = [")
-
-            target_import_labels = []
-            for dep in artifact.get("deps", []):
-                dep_target_label = escape(strip_packaging_and_classifier_and_version(dep))
-
-                # Coursier returns cyclic dependencies sometimes. Handle it here.
-                # See https://github.com/bazelbuild/rules_jvm_external/issues/172
-                if dep_target_label != target_label:
-                    target_import_labels.append("\t\t\":%s\",\n" % dep_target_label)
-            target_import_labels = _deduplicate_list(target_import_labels)
-
-            target_import_string.append("".join(target_import_labels) + "\t],")
-            coordinates = artifact.get("maven_coordinates", artifact["coordinates"])
-            target_import_string.append("\ttags = [\"maven_coordinates=%s\"]," % coordinates)
-
-            alias_visibility = "\tvisibility = %s,\n" % visibility
-            target_import_string.append("\tvisibility = %s," % visibility)
-
-            target_import_string.append(")")
-
-            all_imports.append("\n".join(target_import_string))
-
-            versioned_target_alias_label = escape(strip_packaging_and_classifier(artifact["coordinates"]))
-            all_imports.append("alias(\n\tname = \"%s\",\n\tactual = \"%s\",\n%s)" %
-                               (versioned_target_alias_label, target_label, alias_visibility))
+            all_imports.extend(_generate_pom_dependency_target(artifact, target_label, visibility))
 
     return ("\n".join(all_imports), jar_versionless_target_labels)
 

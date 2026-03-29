@@ -22,6 +22,7 @@ import com.github.bazelbuild.rules_jvm_external.resolver.DependencyInfo;
 import com.google.gson.Gson;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collection;
 import java.util.HashSet;
@@ -253,8 +254,7 @@ public class V3LockFile {
           services.put(key, info.getServices());
 
           if (info.getPath().isPresent()) {
-            // Regularise paths to UNIX format
-            files.put(key, info.getPath().get().toString().replace('\\', '/'));
+            files.put(key, toLockFilePath(coords, info.getPath().get()));
           }
         });
 
@@ -287,6 +287,21 @@ public class V3LockFile {
     lock.put("version", "3");
 
     return lock;
+  }
+
+  private String toLockFilePath(Coordinates coords, Path path) {
+    Path normalizedPath = path.normalize();
+    if (!normalizedPath.isAbsolute()) {
+      return normalizedPath.toString().replace('\\', '/');
+    }
+
+    return coords.getGroupId().replace('.', '/')
+        + "/"
+        + coords.getArtifactId()
+        + "/"
+        + coords.getVersion()
+        + "/"
+        + normalizedPath.getFileName().toString();
   }
 
   private Map<String, Map<String, Object>> ensureArtifactsAllHaveAtLeastOneShaSum(

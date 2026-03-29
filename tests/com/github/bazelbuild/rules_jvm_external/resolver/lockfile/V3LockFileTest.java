@@ -27,6 +27,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -214,6 +215,48 @@ public class V3LockFileTest {
     assertNotNull(rendered.get("services"));
     assertNotNull(rendered.get("repositories"));
     assertEquals("3", rendered.get("version"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void shouldRenderExactFilesWhenPathsArePresent() {
+    DependencyInfo info =
+        new DependencyInfo(
+            new Coordinates("com.example:item:1.0.0"),
+            repos,
+            Optional.of(Path.of("custom/path/item-metadata-1.0.0.jar")),
+            Optional.of("abc123"),
+            Set.of(),
+            Set.of(),
+            Set.of(),
+            new TreeMap<>());
+
+    Map<String, Object> rendered = new V3LockFile(repos, Set.of(info), Set.of(), false).render();
+
+    Map<String, String> files = (Map<String, String>) rendered.get("files");
+    assertNotNull(files);
+    assertEquals("custom/path/item-metadata-1.0.0.jar", files.get("com.example:item"));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void shouldRelativizeAbsolutePathsWhenRenderingFiles() {
+    DependencyInfo info =
+        new DependencyInfo(
+            new Coordinates("com.example:item:1.0.0"),
+            repos,
+            Optional.of(Path.of("/tmp/gradle-cache/hash/item-metadata-1.0.0.jar")),
+            Optional.of("abc123"),
+            Set.of(),
+            Set.of(),
+            Set.of(),
+            new TreeMap<>());
+
+    Map<String, Object> rendered = new V3LockFile(repos, Set.of(info), Set.of(), false).render();
+
+    Map<String, String> files = (Map<String, String>) rendered.get("files");
+    assertNotNull(files);
+    assertEquals("com/example/item/1.0.0/item-metadata-1.0.0.jar", files.get("com.example:item"));
   }
 
   @Test
